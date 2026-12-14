@@ -123,6 +123,7 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
         return true;
     }
 
+    let prompt = native_first_person(s);
     let first_person = pressed & FIRST_PERSON != 0;
     if first_person {
         change::flush(s);
@@ -142,7 +143,7 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
         }
         return false;
     }
-    let mut dirty = first_person;
+    let mut dirty = first_person || prompt;
     let keys = repeat(&mut s.menu, held, pressed, now);
     if let Some(action) = navigation(&s.menu, keys)
         && (s.menu.drag.is_none() || matches!(action, Action::Close(_)))
@@ -164,6 +165,17 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
         }
         view::refresh(s, now, dirty);
     }
+    true
+}
+
+/// Keeps the first-person row, and so F7, aligned with a toggle made with
+/// the title's native 1P/3P prompt, without rewriting `settings.ini`.
+fn native_first_person(s: &mut State) -> bool {
+    let Some(on) = crate::firstperson::take_native_sync() else { return false };
+    let Some(o) = s.opts.iter().position(|o| o.def.target == larp_game::settings::Target::FirstPerson) else { return false };
+    let pick = Some(usize::from(on));
+    s.opts[o].wanted = pick;
+    s.opts[o].running = pick;
     true
 }
 
