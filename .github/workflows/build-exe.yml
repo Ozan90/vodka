@@ -1,0 +1,38 @@
+name: Build vodka.exe
+
+# Personal build for this fork: builds vodka.exe from a branch and offers it
+# as a download (Actions -> this run -> Artifacts). Not part of any PR.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to build
+        default: native-first-person-prompt
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Build vodka.exe (release)
+        run: |
+          $env:VODKA_BUILD_ID = "$(git rev-parse --short HEAD)-fork"
+          cargo build --release --locked -p larp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\target\release\vodka.exe --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-exe-${{ inputs.ref }}
+          path: target/release/vodka.exe
+          retention-days: 14
