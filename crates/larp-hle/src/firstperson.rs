@@ -196,6 +196,38 @@ unsafe extern "C" fn cam_postfx_start_entered(regs: *mut Regs) {
     }
 }
 
+/// A view change that is logged: into or out of first person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Transition {
+    Entered,
+    Released,
+}
+
+/// What the change from `from` to `to` is, if it enters or leaves first
+/// person; `None` when the mode does not change (a frame already in the
+/// target mode) or neither side is first person.
+fn transition(from: u32, to: u32) -> Option<Transition> {
+    if from == to {
+        None
+    } else if to == FIRST_PERSON {
+        Some(Transition::Entered)
+    } else if from == FIRST_PERSON {
+        Some(Transition::Released)
+    } else {
+        None
+    }
+}
+
+/// Logs a view change once, as it is applied: `source` is `option` (the
+/// settings switch, its F10 row, F7) or `prompt` (the title's 1P/3P prompt).
+fn log_transition(from: u32, to: u32, source: &'static str) {
+    match transition(from, to) {
+        Some(Transition::Entered) => tracing::info!(from, to, source, "camera: entered first person"),
+        Some(Transition::Released) => tracing::info!(from, to, source, "camera: released first person"),
+        None => {}
+    }
+}
+
 unsafe fn title_set_view_mode(vs: *mut u8, mode: u32) {
     if let Some(rt) = VS_RT.get() {
         // SAFETY: `rt.set_view_mode` is `SetViewMode(view_state *, u32)` on the update thread.
@@ -267,11 +299,13 @@ unsafe fn step_view_state(vs: *mut u8, layout: &ViewStateLayout, ops: &ViewState
             if director_override == 0 {
                 if mode == THIRD_PERSON {
                     if !blocked_for_entry {
+                        log_transition(mode, FIRST_PERSON, "prompt");
                         store(true);
                         APPLIED.store(true, Ordering::Relaxed);
                         NATIVE_SYNC.store(SYNC_ON, Ordering::Release);
                     }
                 } else {
+                    log_transition(mode, THIRD_PERSON, "prompt");
                     store(false);
                     APPLIED.store(false, Ordering::Relaxed);
                     NATIVE_SYNC.store(SYNC_OFF, Ordering::Release);
@@ -287,6 +321,7 @@ unsafe fn step_view_state(vs: *mut u8, layout: &ViewStateLayout, ops: &ViewState
             // The title disables 3P distance cycling (`+0x84 = 0`) while `mode == 2`,
             // so only `NATIVE_FP_PROMPT_HASH` (handled above) exits 1P from in-game.
             if gameplay_dominant && !suppressed && (!applied || mode == THIRD_PERSON) {
+                log_transition(mode, FIRST_PERSON, "option");
                 (ops.set_view_mode)(vs, FIRST_PERSON);
                 user_toggled_ptr.write(1);
                 pref_tp_ptr.write(0);
@@ -306,6 +341,7 @@ unsafe fn step_view_state(vs: *mut u8, layout: &ViewStateLayout, ops: &ViewState
         }
 
         APPLIED.store(false, Ordering::Relaxed);
+        log_transition(mode, THIRD_PERSON, "option");
         (ops.set_view_mode)(vs, THIRD_PERSON);
         if use_pref_dist != 0 {
             let dist = (ops.get_pref_dist)(vs);
@@ -490,6 +526,19 @@ pub unsafe fn install_view_state(base: usize, p: &FirstPersonHooks) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transitions_are_logged_only_when_first_person_changes() {
+        assert_eq!(transition(THIRD_PERSON, FIRST_PERSON), Some(Transition::Entered));
+        assert_eq!(transition(FIRST_PERSON, THIRD_PERSON), Some(Transition::Released));
+        assert_eq!(transition(1, FIRST_PERSON), Some(Transition::Entered));
+        // A frame already in the target mode (taking over a first-person view the
+        // title holds, or a release with nothing to release) logs nothing.
+        assert_eq!(transition(FIRST_PERSON, FIRST_PERSON), None);
+        assert_eq!(transition(THIRD_PERSON, THIRD_PERSON), None);
+        // Between two non-first-person modes is not a first-person transition.
+        assert_eq!(transition(1, THIRD_PERSON), None);
+    }
 
     const TEST_LAYOUT: ViewStateLayout = ViewStateLayout {
         suppress_owner_at: 0x30,
