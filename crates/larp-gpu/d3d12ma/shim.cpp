@@ -447,6 +447,13 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     *taken = own.Stats.AllocationBytes;
 }
 
+// Frees one empty block of the pools that has stood empty for `min_ms`; 1 if it did.
+extern "C" int larp_d3d12ma_release_aged(Heaps* heaps, UINT64 min_ms) {
+    for (D3D12MA::Pool* pool : heaps->pools)
+        if (pool->LarpReleaseAgedEmpty(min_ms)) return 1;
+    return 0;
+}
+
 // Where `texture`'s piece lies: its heap (as a number; 0 for a texture with a heap of its own or not
 // placed here), the bytes taken in that heap, and the heap's size. (LarpCity PR #5691.)
 extern "C" void larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64* heap, UINT64* taken, UINT64* size) {

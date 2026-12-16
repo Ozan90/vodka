@@ -5845,6 +5845,7 @@ public:
         Allocation** pAllocations);
 
     void Free(Allocation* hAllocation);
+    bool LarpReleaseAgedEmpty(UINT64 minMs);
 
     HRESULT CreateResource(
         UINT64 size,
@@ -5878,6 +5879,7 @@ private:
     hysteresis to avoid pessimistic case of alternating creation and destruction
     of a ID3D12Heap. */
     bool m_HasEmptyBlock;
+    UINT64 m_LarpEmptySince = 0; // larp: GetTickCount64 when m_HasEmptyBlock last became true
     D3D12MA_RW_MUTEX m_Mutex;
     // Incrementally sorted by sumFreeSize, ascending.
     Vector<NormalBlock*> m_Blocks;
@@ -8747,6 +8749,7 @@ void BlockVector::Free(Allocation* hAllocation)
             // We now have first empty block.
             else
             {
+                if (!m_HasEmptyBlock) m_LarpEmptySince = GetTickCount64();
                 m_HasEmptyBlock = true;
             }
         }
@@ -8772,6 +8775,34 @@ void BlockVector::Free(Allocation* hAllocation)
     {
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
     }
+}
+
+// larp: vkd3d-proton never reports usage past the budget, so `budgetExceeded` never frees the one
+// empty block a pool keeps. The caller (`cardmem::pressure_tick`) frees one that has stood empty
+// for `minMs`, one at a time, so no heap is destroyed inside a free that a grow would remake.
+bool BlockVector::LarpReleaseAgedEmpty(UINT64 minMs)
+{
+    NormalBlock* pBlockToDelete = NULL;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (m_HasEmptyBlock && m_Blocks.size() > m_MinBlockCount && GetTickCount64() - m_LarpEmptySince >= minMs)
+        {
+            for (size_t i = 0; i < m_Blocks.size(); ++i)
+            {
+                if (m_Blocks[i]->m_pMetadata->IsEmpty())
+                {
+                    pBlockToDelete = m_Blocks[i];
+                    m_Blocks.remove(i);
+                    m_HasEmptyBlock = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (pBlockToDelete == NULL)
+        return false;
+    D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
+    return true;
 }
 
 HRESULT BlockVector::CreateResource(
@@ -10168,6 +10199,11 @@ DefragmentationContext::~DefragmentationContext()
 POOL_DESC Pool::GetDesc() const
 {
     return m_Pimpl->GetDesc();
+}
+
+bool Pool::LarpReleaseAgedEmpty(UINT64 minMs)
+{
+    return m_Pimpl->GetBlockVector()->LarpReleaseAgedEmpty(minMs);
 }
 
 void Pool::GetStatistics(Statistics* pStats)

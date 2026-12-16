@@ -1013,6 +1013,9 @@ public:
     */
     void GetStatistics(Statistics* pStats);
 
+    /// larp: frees one block empty for at least `minMs`, if the pool may; true if it did.
+    bool LarpReleaseAgedEmpty(UINT64 minMs);
+
     /** \brief Retrieves detailed statistics of the custom pool that are slower to calculate.
 
     \param[out] pStats %Statistics of the current pool.

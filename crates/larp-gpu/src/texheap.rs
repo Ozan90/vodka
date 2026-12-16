@@ -56,6 +56,7 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+    fn larp_d3d12ma_release_aged(heaps: *mut c_void, min_ms: u64) -> i32;
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
@@ -112,7 +113,8 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
             BLOCK_COMPACT
         }
-        Some(f) if f.budget > 12 << 30 => BLOCK_STREAMING,
+        // `system`, not `budget`: a launch cap below the device's must not shrink the blocks.
+        Some(f) if f.system > 12 << 30 => BLOCK_STREAMING,
         _ => BLOCK,
     }
 }
@@ -243,6 +245,13 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.raw, &mut heaps, &mut taken) };
     Some([heaps, taken])
+}
+
+/// Frees one block of the pools that has stood empty for `min_ms`; whether it did.
+pub(crate) fn release_one_aged_empty(min_ms: u64) -> bool {
+    let Some(Some(allocator)) = ALLOCATOR.get() else { return false };
+    // SAFETY: the allocator is live for the run.
+    unsafe { larp_d3d12ma_release_aged(allocator.raw, min_ms) != 0 }
 }
 
 /// The heap `texture` was placed in, as a number (never 0); `None` for a
@@ -495,13 +504,16 @@ mod tests {
     #[test]
     fn streaming_blocks_require_budget_and_headroom() {
         const GIB: u64 = 1 << 30;
-        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 * GIB });
+        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: budget });
         assert_eq!(select_block_size(None, None), BLOCK);
         assert_eq!(select_block_size(None, card(7 * GIB, GIB)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB - 1, 0)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB, 0)), BLOCK);
         assert_eq!(select_block_size(None, card(12 * GIB, 0)), BLOCK);
         assert_eq!(select_block_size(None, card(12 * GIB + 1, 0)), BLOCK_STREAMING);
+        // A launch cap under the device's budget does not shrink the blocks.
+        let capped = crate::cardmem::Figures { budget: 12000 << 20, system: 16 * GIB, used: 0 };
+        assert_eq!(select_block_size(None, Some(capped)), BLOCK_STREAMING);
         for (budget, expected) in [(11 * GIB, BLOCK), (16 * GIB, BLOCK_STREAMING)] {
             let used = card(budget, 0).unwrap().target() - 4 * GIB;
             assert_eq!(select_block_size(None, card(budget, used)), expected);

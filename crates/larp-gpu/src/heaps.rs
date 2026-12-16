@@ -701,7 +701,7 @@ fn release(kind: Kind, released: Option<Heap>) {
 }
 
 fn card_spare_idle_ms(f: crate::cardmem::Figures, tight: bool) -> Option<u64> {
-    if f.over_budget() {
+    if f.near_budget() {
         Some(OVER_BUDGET_IDLE_MS)
     } else if tight && f.budget != 0 && f.used >= f.target() {
         Some(SPARE_IDLE_MS)
@@ -910,14 +910,16 @@ mod tests {
     }
 
     #[test]
-    fn only_over_budget_cards_use_the_short_spare_timeout() {
+    fn cards_near_their_budget_use_the_short_spare_timeout() {
         use crate::cardmem::Figures;
         for (budget, tight) in [(7_u64 << 30, true), (16 << 30, false)] {
             let f = Figures { budget, system: budget, used: 0 };
             let normal = tight.then_some(SPARE_IDLE_MS);
             assert_eq!(card_spare_idle_ms(Figures { used: f.target() - 1, ..f }, tight), None);
             assert_eq!(card_spare_idle_ms(Figures { used: f.target(), ..f }, tight), normal);
-            assert_eq!(card_spare_idle_ms(Figures { used: budget, ..f }, tight), normal);
+            let mid = f.target() + (budget - f.target()) / 2;
+            assert_eq!(card_spare_idle_ms(Figures { used: mid, ..f }, tight), normal);
+            assert_eq!(card_spare_idle_ms(Figures { used: budget, ..f }, tight), Some(OVER_BUDGET_IDLE_MS));
             assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight), Some(OVER_BUDGET_IDLE_MS));
         }
         assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, true), None);

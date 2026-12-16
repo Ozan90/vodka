@@ -131,11 +131,16 @@ impl Figures {
         self.budget != 0 && self.used > self.budget
     }
 
+    // vkd3d-proton (Linux) never reports use above the DXGI budget, so `used > budget` never fires there.
+    pub(crate) fn near_budget(&self) -> bool {
+        self.budget != 0 && self.used > self.target() + (self.budget - self.target()) / 2
+    }
+
     /// Adapted from Testgithub-cpu's VODKA #1377. Keep the nearest band
     /// whole within the margin. Past the budget, allow both near-band
     /// drops as in VGLALALA's vodka-rdna 9cd83d07, even without refusals.
     fn pressure_floor(&self) -> u32 {
-        if self.over_budget() {
+        if self.near_budget() {
             MOST_PRESSURE
         } else if self.budget != 0 && self.used > self.target() {
             CARD_OVER_MOST
@@ -454,6 +459,23 @@ fn shortage(refused: u64, space: u64, budget: u64, next_budget: Option<u64>) -> 
     if next_budget.is_some_and(|next| next > budget) { space } else { refused }
 }
 
+/// An empty heap block is freed no sooner than this after it emptied, and
+/// at most one in this long (`heaps::OVER_BUDGET_IDLE_MS`).
+const EMPTY_SWEEP_MS: u64 = 1_000;
+
+/// When the last sweep ran, in `Instant` ms since the first tick.
+static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+
+/// D3D12MA frees an empty block only past the budget, which vkd3d never reports.
+fn release_empty_blocks(f: Figures) -> bool {
+    f.near_budget()
+}
+
+fn sweep_due(now_ms: u64, last_ms: u64) -> bool {
+    now_ms.saturating_sub(last_ms) >= EMPTY_SWEEP_MS
+}
+
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
 /// nothing.
@@ -464,6 +486,14 @@ pub(crate) fn pressure_tick(frame: u64) {
         return;
     }
     let card = figures();
+    if card.is_some_and(release_empty_blocks) {
+        // +1: the zero stamp means "never swept", due after the first second.
+        let now = u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX) + 1;
+        let last = LAST_SWEEP_MS.load(Relaxed);
+        if sweep_due(now, last) && LAST_SWEEP_MS.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+            crate::texheap::release_one_aged_empty(EMPTY_SWEEP_MS);
+        }
+    }
     // Only this function accesses PRESSURE, always by try_lock. Serialize
     // the sample and elastic step so two ticks cannot consume the same event.
     let Ok(mut g) = PRESSURE.try_lock() else { return };
@@ -653,7 +683,7 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 }
 
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
-    placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
+    placement_cap(f.system, upscaler).saturating_sub(f.used.saturating_add(placed))
 }
 
 /// What the copies leave on a card under [`SHARE_UNDER`] for Ray
@@ -689,7 +719,7 @@ pub(crate) fn compaction_threshold(f: Figures) -> u64 {
 }
 
 pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
-    f.target().saturating_sub(256 << 20).min(placement_cap(f.budget, upscaler))
+    f.target().saturating_sub(256 << 20).min(placement_cap(f.system, upscaler))
 }
 
 fn placement_room() -> u64 {
@@ -924,6 +954,13 @@ mod tests {
     }
 
     #[test]
+    fn placement_follows_the_device_budget_under_a_launch_cap() {
+        let f = Figures { budget: 12000 << 20, system: 13000 << 20, used: 0 };
+        assert_eq!(placement_room_since(f, 0, false), placement_cap(13000 << 20, false));
+        assert_eq!(compaction_threshold_for(f, false), f.target().saturating_sub(256 << 20).min(placement_cap(13000 << 20, false)));
+    }
+
+    #[test]
     fn the_target_is_unchanged_by_the_upscaler_room() {
         // (LarpCity PR #5691: the margin is a thirty-second now.)
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
@@ -1071,14 +1108,17 @@ mod tests {
     }
 
     #[test]
-    fn only_usage_past_a_valid_budget_can_thin_near_bands_without_refusals() {
+    fn usage_in_the_last_half_of_the_margin_thins_near_bands_without_refusals() {
         for budget in [EIGHT_GB_BUDGET, 16 * GIB] {
             let f = Figures { budget, system: budget, used: 0 };
+            let mid = f.target() + (budget - f.target()) / 2;
             for (used, floor) in [
                 (0, 0),
                 (f.target(), 0),
                 (f.target() + 1, 2),
-                (budget, 2),
+                (mid, 2),
+                (mid + 1, 4),
+                (budget, 4),
                 (budget + 1, 4),
             ] {
                 assert_eq!(Figures { used, ..f }.pressure_floor(), floor);
@@ -1099,10 +1139,26 @@ mod tests {
                 assert_eq!(p.step(over), Some(level));
             }
             assert!(run(&mut p, over, 10_000).is_empty());
-            let margin = Sample { card_floor: Figures { used: f.budget, ..f }.pressure_floor(), ..CALM };
+            let margin = Sample { card_floor: Figures { used: f.target() + 1, ..f }.pressure_floor(), ..CALM };
             assert_eq!(run(&mut p, margin, LOWER_FRAMES * 3), [3, 2]);
             assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [1, 0]);
         }
+    }
+
+    #[test]
+    fn a_card_held_just_under_its_budget_raises_to_four() {
+        let f = |mb: u64| Figures { budget: 13055 << 20, system: 13055 << 20, used: mb << 20 };
+        let near = Sample { card_floor: f(13007).pressure_floor(), ..CALM };
+        assert_eq!(near.card_floor, MOST_PRESSURE);
+        let mut p = Pressure::default();
+        run(&mut p, OVER_TARGET, RAISE_FRAMES * 2);
+        assert_eq!(p.level, 2);
+        assert_eq!(run(&mut p, near, RAISE_FRAMES * 2), [3, 4]);
+        assert_eq!(f(12455).pressure_floor(), 0);
+        assert!(release_empty_blocks(f(13007)));
+        assert!(!release_empty_blocks(f(12455)));
+        assert!(!sweep_due(1999, 1000));
+        assert!(sweep_due(2000, 1000));
     }
 
     #[test]
