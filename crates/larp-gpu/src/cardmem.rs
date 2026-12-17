@@ -591,6 +591,21 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
         "card memory summary"
     );
+    // What the card's use holds beyond the pools: candidates for the part
+    // that grows over a session (draft diagnostics).
+    let [allocators, allocators_released] = crate::allocators::alive();
+    let [placed, given, lost, heaps, released] = crate::heaps::counts();
+    tracing::info!(
+        unpooled_mb = mb(f.used).saturating_sub(a.largest(crate::hostmem::Place::Card).iter().map(|p| mb(p.1)).sum::<u64>() + free),
+        allocators,
+        allocators_released,
+        placed,
+        given,
+        lost,
+        heaps,
+        released,
+        "card memory beyond the pools"
+    );
     #[cfg(feature = "diagnostics")]
     placeline::pressure_log::summary();
     crate::calm::line();

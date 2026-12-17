@@ -407,6 +407,13 @@ pub(crate) fn sent_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 
+/// Command allocators alive and released for their age since the start
+/// (`crate::cardmem`'s summary: each keeps the command memory of the
+/// largest lists recorded from it).
+pub(crate) fn alive() -> [u64; 2] {
+    [COUNTS[ALIVE].load(Relaxed), COUNTS[RETIRED].load(Relaxed)]
+}
+
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
