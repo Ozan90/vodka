@@ -15,8 +15,10 @@
 //! - from the run's own baseline use plus a fifth ([`soft_start`]) the
 //!   oldest kept mips are dropped, a little each frame (`crate::mips`
 //!   `calm_shed`). The baseline is the card's use about a minute into the
-//!   world ([`BASELINE_FRAMES`]); before it is taken, the zone starts twice
-//!   the heaps' reserve below the target.
+//!   world: after [`BASELINE_FRAMES`] frames of the world ([`WORLD_DRAWS`]
+//!   draws or more; menus and loading screens draw a handful). It is taken
+//!   once a run. Before it is taken, the zone starts twice the heaps'
+//!   reserve below the target.
 //!
 //! Only kept textures (none of a handle's shown ones) are dropped, least
 //! recently kept first; compaction moves shown textures, it does not drop
@@ -54,17 +56,23 @@ struct Rates {
     /// Draws per frame: over ~20 s and over ~0.5 s.
     long_draws: f64,
     short_draws: f64,
-    /// Frames seen, and frames since the last spike.
+    /// Frames seen, frames of the world ([`WORLD_DRAWS`]), and frames since
+    /// the last spike.
     frames: u64,
+    world_frames: u64,
     since_spike: u64,
 }
 
 impl Rates {
-    const NEW: Self = Self { long_dt: 0.0, short_dt: 0.0, long_draws: 0.0, short_draws: 0.0, frames: 0, since_spike: 0 };
+    const NEW: Self =
+        Self { long_dt: 0.0, short_dt: 0.0, long_draws: 0.0, short_draws: 0.0, frames: 0, world_frames: 0, since_spike: 0 };
 
     /// Takes in one presented frame: its interval and its draws.
     fn note(&mut self, dt_us: f64, draws: f64) {
         self.frames += 1;
+        if draws >= WORLD_DRAWS {
+            self.world_frames += 1;
+        }
         if self.frames == 1 {
             (self.long_dt, self.short_dt, self.long_draws, self.short_draws) = (dt_us, dt_us, draws, draws);
             return;
@@ -103,9 +111,11 @@ const QUIET_FRAMES: u64 = 60;
 const CALM_DT: f64 = 0.85;
 const CALM_DRAWS: f64 = 0.6;
 
-/// Presented frames before the baseline use is taken (~1 min at 60 fps,
-/// past the world's first load).
+/// Frames of the world before the baseline use is taken (~1 min at 60 fps,
+/// past the world's first load), and the draws a frame of the world has at
+/// least (a menu or loading screen draws a handful; the world thousands).
 const BASELINE_FRAMES: u64 = 3_600;
+const WORLD_DRAWS: f64 = 1_000.0;
 
 static RATES: Mutex<Rates> = Mutex::new(Rates::NEW);
 /// The card's use at [`BASELINE_FRAMES`], bytes; 0 before.
@@ -125,12 +135,14 @@ pub(crate) fn note_frame(dt_us: u32, draws: u64) -> bool {
     if !enabled() {
         return false;
     }
-    let (calm, frames) = {
+    let (calm, world_frames, was) = {
         let mut r = RATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was = r.world_frames;
         r.note(f64::from(dt_us), draws as f64);
-        (r.calm(), r.frames)
+        (r.calm(), r.world_frames, was)
     };
-    if frames == BASELINE_FRAMES
+    if world_frames == BASELINE_FRAMES
+        && was < BASELINE_FRAMES
         && let Some(f) = crate::cardmem::figures()
         && f.budget != 0
     {
@@ -243,6 +255,15 @@ mod tests {
         run(&mut r, WARMUP - 1, 30_000.0, 8_000.0);
         run(&mut r, 1, 10_000.0, 1_000.0);
         assert!(!r.calm());
+    }
+
+    #[test]
+    fn menus_and_loading_screens_are_not_frames_of_the_world() {
+        let mut r = Rates::NEW;
+        run(&mut r, 10_000, 16_000.0, 40.0);
+        assert_eq!(r.world_frames, 0);
+        run(&mut r, 10, 30_000.0, 6_000.0);
+        assert_eq!(r.world_frames, 10);
     }
 
     #[test]
