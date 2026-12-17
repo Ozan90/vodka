@@ -39,11 +39,13 @@ jobs:
       - name: Build vodka.exe (release)
         run: |
           $env:VODKA_BUILD_ID = "$(git rev-parse --short HEAD)-fork"
-          cargo build --release --locked -p larp
+          # As the published builds (scripts/build-release.ps1): AVX2/FMA.
+          $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
+          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\target\release\vodka.exe --version
+          & .\target\x86_64-pc-windows-msvc\release\vodka.exe --version
       - uses: actions/upload-artifact@v4
         with:
           name: vodka-exe-${{ inputs.ref }}
-          path: target/release/vodka.exe
+          path: target/x86_64-pc-windows-msvc/release/vodka.exe
           retention-days: 14
