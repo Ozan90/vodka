@@ -33,6 +33,7 @@ mod heaps;
 mod refill;
 mod sparse;
 pub mod cardmem;
+mod calm;
 mod hostmem;
 mod poolheap;
 mod ownedslab;

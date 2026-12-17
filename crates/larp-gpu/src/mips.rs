@@ -2632,6 +2632,17 @@ impl Store {
         self.drop_named(frame, name)
     }
 
+    /// The least recently kept textures leave the store until `most` bytes
+    /// have gone or the kept side is at `floor` (`calm_shed`): the bytes.
+    fn shed_oldest(&mut self, frame: u64, most: u64, floor: u64) -> u64 {
+        let mut shed = 0;
+        while shed < most && self.kept_bytes > floor {
+            let Some(bytes) = self.drop_oldest(frame) else { break };
+            shed += bytes;
+        }
+        shed
+    }
+
     /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
     /// (counted): its bytes.
     /// (LarpCity PR #5691: heap compaction.)
@@ -2666,6 +2677,40 @@ fn kept_cap() -> Option<u64> {
 /// The bytes of the kept textures (`crate::hostmem`'s line), read lock-free.
 pub(crate) fn kept_bytes() -> u64 {
     KEPT_BYTES.load(Relaxed)
+}
+
+/// Kept bytes a calm frame sheds at most, and what the kept side keeps
+/// (`calm_shed`).
+const CALM_SHED_BYTES: u64 = 16 << 20;
+const CALM_KEPT_FLOOR: u64 = 64 << 20;
+
+/// A calm frame (`crate::calm`): while the card's use is in the soft zone
+/// below its target (`crate::calm::soft_start`), the oldest kept textures
+/// leave the store, at most [`CALM_SHED_BYTES`] a frame and down to
+/// [`CALM_KEPT_FLOOR`], so a heavy scene finds room without dropping them
+/// then. Once a frame, and never waits for the store: a frame that finds it
+/// taken sheds nothing.
+pub(crate) fn calm_shed() {
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if LAST.swap(frame, Relaxed) == frame {
+        return;
+    }
+    let Some(f) = crate::cardmem::figures() else { return };
+    if f.budget == 0 || f.used < crate::calm::soft_start(f) || kept_bytes() <= CALM_KEPT_FLOOR {
+        return;
+    }
+    let mut guard = match MIPS.try_write() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let Some(m) = guard.as_mut() else { return };
+    let shed = m.store.shed_oldest(frame, CALM_SHED_BYTES, CALM_KEPT_FLOOR);
+    sync_kept_bytes(m);
+    if shed != 0 {
+        crate::calm::add_shed(shed);
+    }
 }
 
 /// The store's look at the card's memory once per frame (`Host::mips_send`,
@@ -2850,7 +2895,9 @@ fn sparse_heaps() -> Option<SparseHeaps> {
         CompactionMode::Always => true,
     };
     let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
-    let card_over = compaction_pressure(figures, always)?;
+    let gate = crate::calm::gate();
+    let card_over = compaction_pressure_gated(figures, always, gate)?;
+    let calm_pass = gate == crate::calm::Gate::Calm && !card_over;
     let (ids, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
     if ids.is_empty() || free == 0 {
         return None;
@@ -2868,6 +2915,9 @@ fn sparse_heaps() -> Option<SparseHeaps> {
         over_target: card_over,
         at_budget: figures.is_some_and(|(f, _)| f.budget != 0 && f.used >= f.budget),
     };
+    if calm_pass {
+        crate::calm::add_pass();
+    }
     Some(SparseHeaps { ids, page: page as usize, revisions, pressure })
 }
 
@@ -2878,6 +2928,74 @@ fn compaction_pressure(figures: Option<(crate::cardmem::Figures, u64)>, always: 
         Some((f, threshold)) if f.budget != 0 && (always || f.used > threshold) => Some(f.used > f.target()),
         _ if always => Some(false),
         _ => None,
+    }
+}
+
+/// [`compaction_pressure`] with the last frame's judgement (`crate::calm`):
+/// a calm frame compacts below the threshold too, so heaps that empty go
+/// back to the system ahead of need; a busy one leaves the preventive slices
+/// below the target for a calm frame. Past the target, as before.
+fn compaction_pressure_gated(
+    figures: Option<(crate::cardmem::Figures, u64)>,
+    always: bool,
+    gate: crate::calm::Gate,
+) -> Option<bool> {
+    use crate::calm::Gate;
+    let over = compaction_pressure(figures, always);
+    match (gate, over) {
+        (Gate::Off, over) => over,
+        (_, Some(true)) => Some(true),
+        (Gate::Busy, Some(false)) if !always => None,
+        (Gate::Calm, None) if figures.is_some_and(|(f, _)| f.budget != 0) => Some(false),
+        (_, over) => over,
+    }
+}
+
+#[cfg(test)]
+mod calm_gate_tests {
+    use super::compaction_pressure_gated as gated;
+    use crate::calm::Gate;
+    use crate::cardmem::Figures;
+
+    const GIB: u64 = 1 << 30;
+
+    fn at(used: u64) -> Option<(Figures, u64)> {
+        let f = Figures { budget: 13 * GIB, system: 13 * GIB, used };
+        Some((f, f.target() - GIB / 4))
+    }
+
+    #[test]
+    fn off_keeps_the_layers_rules() {
+        for used in [GIB, 12 * GIB + GIB / 2, 13 * GIB] {
+            assert_eq!(gated(at(used), false, Gate::Off), super::compaction_pressure(at(used), false));
+        }
+    }
+
+    #[test]
+    fn past_the_target_compacts_calm_or_busy() {
+        let over = at(13 * GIB - 1);
+        assert_eq!(gated(over, false, Gate::Busy), Some(true));
+        assert_eq!(gated(over, false, Gate::Calm), Some(true));
+    }
+
+    #[test]
+    fn below_the_target_busy_frames_wait_and_calm_ones_compact() {
+        let near = at(12 * GIB + 460 * (1 << 20));
+        assert_eq!(super::compaction_pressure(near, false), Some(false));
+        assert_eq!(gated(near, false, Gate::Busy), None);
+        assert_eq!(gated(near, false, Gate::Calm), Some(false));
+        let low = at(8 * GIB);
+        assert_eq!(super::compaction_pressure(low, false), None);
+        assert_eq!(gated(low, false, Gate::Calm), Some(false));
+        assert_eq!(gated(low, false, Gate::Busy), None);
+    }
+
+    #[test]
+    fn no_budget_no_calm_compaction() {
+        let none = Some((Figures { budget: 0, system: 0, used: GIB }, 0));
+        assert_eq!(gated(none, false, Gate::Calm), None);
+        assert_eq!(gated(None, false, Gate::Calm), None);
+        assert_eq!(gated(None, true, Gate::Busy), Some(false));
     }
 }
 

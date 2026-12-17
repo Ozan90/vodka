@@ -593,6 +593,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     );
     #[cfg(feature = "diagnostics")]
     placeline::pressure_log::summary();
+    crate::calm::line();
 }
 
 /// The streaming pressure's level now, for the menu and the panel.
