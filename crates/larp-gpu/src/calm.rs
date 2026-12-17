@@ -12,8 +12,16 @@
 //! otherwise leave until it must:
 //! - the textures' heaps are compacted below the target too, so heaps that
 //!   empty go back to the system (`crate::mips` `sparse_heaps`);
-//! - within a soft zone below the target ([`soft_start`]) the oldest kept
-//!   mips are dropped, a little each frame (`crate::mips` `calm_shed`).
+//! - from the run's own baseline use plus a fifth ([`soft_start`]) the
+//!   oldest kept mips are dropped, a little each frame (`crate::mips`
+//!   `calm_shed`). The baseline is the card's use about a minute into the
+//!   world ([`BASELINE_FRAMES`]); before it is taken, the zone starts twice
+//!   the heaps' reserve below the target.
+//!
+//! Only kept textures (none of a handle's shown ones) are dropped, least
+//! recently kept first; compaction moves shown textures, it does not drop
+//! them. Past the target (the last ~1/32 of the budget) the layer sheds as
+//! before, calm or not: this is in addition to that.
 //!
 //! On busy frames the preventive compaction slices below the target wait for
 //! a calm one; past the target the layer sheds as before, calm or not.
@@ -95,7 +103,13 @@ const QUIET_FRAMES: u64 = 60;
 const CALM_DT: f64 = 0.85;
 const CALM_DRAWS: f64 = 0.6;
 
+/// Presented frames before the baseline use is taken (~1 min at 60 fps,
+/// past the world's first load).
+const BASELINE_FRAMES: u64 = 3_600;
+
 static RATES: Mutex<Rates> = Mutex::new(Rates::NEW);
+/// The card's use at [`BASELINE_FRAMES`], bytes; 0 before.
+static BASELINE: AtomicU64 = AtomicU64::new(0);
 static CALM: AtomicBool = AtomicBool::new(false);
 
 /// Frames seen and calm frames, kept bytes shed and calm compaction passes,
@@ -111,11 +125,23 @@ pub(crate) fn note_frame(dt_us: u32, draws: u64) -> bool {
     if !enabled() {
         return false;
     }
-    let calm = {
+    let (calm, frames) = {
         let mut r = RATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         r.note(f64::from(dt_us), draws as f64);
-        r.calm()
+        (r.calm(), r.frames)
     };
+    if frames == BASELINE_FRAMES
+        && let Some(f) = crate::cardmem::figures()
+        && f.budget != 0
+    {
+        BASELINE.store(f.used, Relaxed);
+        tracing::info!(
+            baseline_mb = f.used >> 20,
+            soft_start_mb = soft_start(f) >> 20,
+            target_mb = f.target() >> 20,
+            "calm cleanup: baseline taken; calm frames shed kept mips from the soft start up"
+        );
+    }
     CALM.store(calm, Relaxed);
     FRAMES.fetch_add(1, Relaxed);
     if calm {
@@ -143,10 +169,20 @@ pub(crate) fn gate() -> Gate {
     }
 }
 
-/// Where the soft zone below the target starts: kept mips are shed on calm
-/// frames from this use up. Twice the heaps' free reserve, at least 1 GiB.
+/// Where the soft zone starts: kept mips are shed on calm frames from this
+/// use up ([`soft_start_for`] with the run's baseline).
 pub(crate) fn soft_start(f: crate::cardmem::Figures) -> u64 {
-    f.target().saturating_sub((2 * f.reserve()).max(1 << 30))
+    soft_start_for(f, BASELINE.load(Relaxed))
+}
+
+/// The baseline use plus a fifth, at least 256 MiB below the target; with
+/// no baseline yet, twice the heaps' free reserve (at least 1 GiB) below it.
+fn soft_start_for(f: crate::cardmem::Figures, baseline: u64) -> u64 {
+    let top = f.target().saturating_sub(256 << 20);
+    if baseline == 0 {
+        return f.target().saturating_sub((2 * f.reserve()).max(1 << 30));
+    }
+    baseline.saturating_add(baseline / 5).min(top)
 }
 
 pub(crate) fn add_shed(bytes: u64) {
@@ -222,10 +258,19 @@ mod tests {
     }
 
     #[test]
-    fn soft_zone_starts_well_below_the_target() {
+    fn soft_zone_starts_well_below_the_target_without_a_baseline() {
         let f = crate::cardmem::Figures { budget: 13_500 << 20, system: 13_500 << 20, used: 0 };
-        let start = soft_start(f);
+        let start = soft_start_for(f, 0);
         assert!(start < f.target());
         assert!(f.target() - start >= 1 << 30);
+    }
+
+    #[test]
+    fn soft_zone_starts_at_the_baseline_plus_a_fifth() {
+        let f = crate::cardmem::Figures { budget: 13_500 << 20, system: 13_500 << 20, used: 0 };
+        // 9.5 GiB a minute in: the zone starts at 11.4 GiB.
+        assert_eq!(soft_start_for(f, 9_728 << 20), (9_728 << 20) + ((9_728 << 20) / 5));
+        // A high baseline still leaves room below the target.
+        assert_eq!(soft_start_for(f, 12_000 << 20), f.target() - (256 << 20));
     }
 }
