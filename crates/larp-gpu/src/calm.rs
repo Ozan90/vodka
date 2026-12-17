@@ -12,13 +12,10 @@
 //! otherwise leave until it must:
 //! - the textures' heaps are compacted below the target too, so heaps that
 //!   empty go back to the system (`crate::mips` `sparse_heaps`);
-//! - from the run's own baseline use plus a fifth ([`soft_start`]) the
-//!   oldest kept mips are dropped, a little each frame (`crate::mips`
-//!   `calm_shed`). The baseline is the card's use about a minute into the
-//!   world: after [`BASELINE_FRAMES`] frames of the world ([`WORLD_DRAWS`]
-//!   draws or more; menus and loading screens draw a handful). It is taken
-//!   once a run. Before it is taken, the zone starts twice the heaps'
-//!   reserve below the target.
+//! - once less than 2 GiB of the budget is free ([`soft_start`];
+//!   `LARP_CALM_FREE_MB` sets another amount) the oldest kept mips are
+//!   dropped, a little each frame (`crate::mips` `calm_shed`). The zone
+//!   starts at least 256 MiB below the target.
 //!
 //! Only kept textures (none of a handle's shown ones) are dropped, least
 //! recently kept first; compaction moves shown textures, it does not drop
@@ -56,23 +53,17 @@ struct Rates {
     /// Draws per frame: over ~20 s and over ~0.5 s.
     long_draws: f64,
     short_draws: f64,
-    /// Frames seen, frames of the world ([`WORLD_DRAWS`]), and frames since
-    /// the last spike.
+    /// Frames seen, and frames since the last spike.
     frames: u64,
-    world_frames: u64,
     since_spike: u64,
 }
 
 impl Rates {
-    const NEW: Self =
-        Self { long_dt: 0.0, short_dt: 0.0, long_draws: 0.0, short_draws: 0.0, frames: 0, world_frames: 0, since_spike: 0 };
+    const NEW: Self = Self { long_dt: 0.0, short_dt: 0.0, long_draws: 0.0, short_draws: 0.0, frames: 0, since_spike: 0 };
 
     /// Takes in one presented frame: its interval and its draws.
     fn note(&mut self, dt_us: f64, draws: f64) {
         self.frames += 1;
-        if draws >= WORLD_DRAWS {
-            self.world_frames += 1;
-        }
         if self.frames == 1 {
             (self.long_dt, self.short_dt, self.long_draws, self.short_draws) = (dt_us, dt_us, draws, draws);
             return;
@@ -111,15 +102,24 @@ const QUIET_FRAMES: u64 = 60;
 const CALM_DT: f64 = 0.85;
 const CALM_DRAWS: f64 = 0.6;
 
-/// Frames of the world before the baseline use is taken (~1 min at 60 fps,
-/// past the world's first load), and the draws a frame of the world has at
-/// least (a menu or loading screen draws a handful; the world thousands).
-const BASELINE_FRAMES: u64 = 3_600;
-const WORLD_DRAWS: f64 = 1_000.0;
+/// Free budget below which calm frames shed kept mips, by default.
+const FREE_MIB: u64 = 2_048;
+
+/// The free budget below which calm frames shed (`LARP_CALM_FREE_MB`, read
+/// once), bytes.
+fn free_bytes() -> u64 {
+    static FREE: OnceLock<u64> = OnceLock::new();
+    *FREE.get_or_init(|| {
+        let mib = std::env::var("LARP_CALM_FREE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(FREE_MIB);
+        tracing::info!(free_mb = mib, "calm cleanup: calm frames shed kept mips once less than this is free");
+        mib << 20
+    })
+}
 
 static RATES: Mutex<Rates> = Mutex::new(Rates::NEW);
-/// The card's use at [`BASELINE_FRAMES`], bytes; 0 before.
-static BASELINE: AtomicU64 = AtomicU64::new(0);
 static CALM: AtomicBool = AtomicBool::new(false);
 
 /// Frames seen and calm frames, kept bytes shed and calm compaction passes,
@@ -135,25 +135,11 @@ pub(crate) fn note_frame(dt_us: u32, draws: u64) -> bool {
     if !enabled() {
         return false;
     }
-    let (calm, world_frames, was) = {
+    let calm = {
         let mut r = RATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let was = r.world_frames;
         r.note(f64::from(dt_us), draws as f64);
-        (r.calm(), r.world_frames, was)
+        r.calm()
     };
-    if world_frames == BASELINE_FRAMES
-        && was < BASELINE_FRAMES
-        && let Some(f) = crate::cardmem::figures()
-        && f.budget != 0
-    {
-        BASELINE.store(f.used, Relaxed);
-        tracing::info!(
-            baseline_mb = f.used >> 20,
-            soft_start_mb = soft_start(f) >> 20,
-            target_mb = f.target() >> 20,
-            "calm cleanup: baseline taken; calm frames shed kept mips from the soft start up"
-        );
-    }
     CALM.store(calm, Relaxed);
     FRAMES.fetch_add(1, Relaxed);
     if calm {
@@ -182,19 +168,14 @@ pub(crate) fn gate() -> Gate {
 }
 
 /// Where the soft zone starts: kept mips are shed on calm frames from this
-/// use up ([`soft_start_for`] with the run's baseline).
+/// use up ([`soft_start_for`] with [`free_bytes`]).
 pub(crate) fn soft_start(f: crate::cardmem::Figures) -> u64 {
-    soft_start_for(f, BASELINE.load(Relaxed))
+    soft_start_for(f, free_bytes())
 }
 
-/// The baseline use plus a fifth, at least 256 MiB below the target; with
-/// no baseline yet, twice the heaps' free reserve (at least 1 GiB) below it.
-fn soft_start_for(f: crate::cardmem::Figures, baseline: u64) -> u64 {
-    let top = f.target().saturating_sub(256 << 20);
-    if baseline == 0 {
-        return f.target().saturating_sub((2 * f.reserve()).max(1 << 30));
-    }
-    baseline.saturating_add(baseline / 5).min(top)
+/// `free` below the budget, and at least 256 MiB below the target.
+fn soft_start_for(f: crate::cardmem::Figures, free: u64) -> u64 {
+    f.budget.saturating_sub(free).min(f.target().saturating_sub(256 << 20))
 }
 
 pub(crate) fn add_shed(bytes: u64) {
@@ -258,15 +239,6 @@ mod tests {
     }
 
     #[test]
-    fn menus_and_loading_screens_are_not_frames_of_the_world() {
-        let mut r = Rates::NEW;
-        run(&mut r, 10_000, 16_000.0, 40.0);
-        assert_eq!(r.world_frames, 0);
-        run(&mut r, 10, 30_000.0, 6_000.0);
-        assert_eq!(r.world_frames, 10);
-    }
-
-    #[test]
     fn a_spike_ends_calm_for_a_while() {
         let mut r = Rates::NEW;
         run(&mut r, 2_000, 30_000.0, 8_000.0);
@@ -279,19 +251,16 @@ mod tests {
     }
 
     #[test]
-    fn soft_zone_starts_well_below_the_target_without_a_baseline() {
+    fn soft_zone_starts_two_gib_below_the_budget() {
         let f = crate::cardmem::Figures { budget: 13_500 << 20, system: 13_500 << 20, used: 0 };
-        let start = soft_start_for(f, 0);
-        assert!(start < f.target());
-        assert!(f.target() - start >= 1 << 30);
+        assert_eq!(soft_start_for(f, FREE_MIB << 20), (13_500 - 2_048) << 20);
     }
 
     #[test]
-    fn soft_zone_starts_at_the_baseline_plus_a_fifth() {
+    fn soft_zone_stays_below_the_target() {
         let f = crate::cardmem::Figures { budget: 13_500 << 20, system: 13_500 << 20, used: 0 };
-        // 9.5 GiB a minute in: the zone starts at 11.4 GiB.
-        assert_eq!(soft_start_for(f, 9_728 << 20), (9_728 << 20) + ((9_728 << 20) / 5));
-        // A high baseline still leaves room below the target.
-        assert_eq!(soft_start_for(f, 12_000 << 20), f.target() - (256 << 20));
+        assert_eq!(soft_start_for(f, 100 << 20), f.target() - (256 << 20));
+        let small = crate::cardmem::Figures { budget: 1 << 30, system: 1 << 30, used: 0 };
+        assert_eq!(soft_start_for(small, FREE_MIB << 20), 0);
     }
 }
