@@ -9,6 +9,10 @@ on:
         description: Branch, tag or commit to build
         default: native-first-person-prompt
         required: true
+      tests:
+        description: Optional larp-gpu test filters to run first (e.g. "calm compaction kept"); empty skips tests
+        default: ""
+        required: false
 
 permissions:
   contents: read
@@ -25,6 +29,13 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
+      - name: Run larp-gpu tests (optional)
+        if: ${{ inputs.tests != '' }}
+        env:
+          FILTERS: ${{ inputs.tests }}
+        run: |
+          cargo test --locked -p larp-gpu --lib -- $env:FILTERS.Split(' ')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build vodka.exe (release)
         run: |
           $env:VODKA_BUILD_ID = "$(git rev-parse --short HEAD)-fork"
