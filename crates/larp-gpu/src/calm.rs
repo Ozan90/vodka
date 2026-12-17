@@ -12,8 +12,9 @@
 //! otherwise leave until it must:
 //! - the textures' heaps are compacted below the target too, so heaps that
 //!   empty go back to the system (`crate::mips` `sparse_heaps`);
-//! - once less than 2 GiB of the budget is free ([`soft_start`];
-//!   `LARP_CALM_FREE_MB` sets another amount) the oldest kept mips are
+//! - once less than 8% of the budget is free ([`soft_start`];
+//!   `LARP_CALM_FREE_PCT` sets another share, `LARP_CALM_FREE_MB` a fixed
+//!   amount) the oldest kept mips are
 //!   dropped, a little each frame (`crate::mips` `calm_shed`). The zone
 //!   starts at least 256 MiB below the target.
 //!
@@ -102,20 +103,35 @@ const QUIET_FRAMES: u64 = 60;
 const CALM_DT: f64 = 0.85;
 const CALM_DRAWS: f64 = 0.6;
 
-/// Free budget below which calm frames shed kept mips, by default.
-const FREE_MIB: u64 = 2_048;
+/// The budget's share, in percent, below which free calm frames shed kept
+/// mips, by default.
+const FREE_PCT: u64 = 8;
 
-/// The free budget below which calm frames shed (`LARP_CALM_FREE_MB`, read
-/// once), bytes.
-fn free_bytes() -> u64 {
-    static FREE: OnceLock<u64> = OnceLock::new();
+/// How much free budget the soft zone starts at: a share of the budget
+/// (`LARP_CALM_FREE_PCT`) or a fixed amount (`LARP_CALM_FREE_MB`, first),
+/// read once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Free {
+    Pct(u64),
+    Mib(u64),
+}
+
+impl Free {
+    fn bytes(self, budget: u64) -> u64 {
+        match self {
+            Free::Pct(p) => budget / 100 * p.min(100),
+            Free::Mib(m) => m << 20,
+        }
+    }
+}
+
+fn free_setting() -> Free {
+    static FREE: OnceLock<Free> = OnceLock::new();
     *FREE.get_or_init(|| {
-        let mib = std::env::var("LARP_CALM_FREE_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(FREE_MIB);
-        tracing::info!(free_mb = mib, "calm cleanup: calm frames shed kept mips once less than this is free");
-        mib << 20
+        let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let free = num("LARP_CALM_FREE_MB").map(Free::Mib).or(num("LARP_CALM_FREE_PCT").map(Free::Pct)).unwrap_or(Free::Pct(FREE_PCT));
+        tracing::info!(?free, "calm cleanup: calm frames shed kept mips once less than this of the budget is free");
+        free
     })
 }
 
@@ -168,9 +184,9 @@ pub(crate) fn gate() -> Gate {
 }
 
 /// Where the soft zone starts: kept mips are shed on calm frames from this
-/// use up ([`soft_start_for`] with [`free_bytes`]).
+/// use up ([`soft_start_for`] with [`free_setting`]).
 pub(crate) fn soft_start(f: crate::cardmem::Figures) -> u64 {
-    soft_start_for(f, free_bytes())
+    soft_start_for(f, free_setting().bytes(f.budget))
 }
 
 /// `free` below the budget, and at least 256 MiB below the target.
@@ -251,9 +267,16 @@ mod tests {
     }
 
     #[test]
-    fn soft_zone_starts_two_gib_below_the_budget() {
+    fn soft_zone_starts_a_share_of_the_budget_below_it() {
         let f = crate::cardmem::Figures { budget: 13_500 << 20, system: 13_500 << 20, used: 0 };
-        assert_eq!(soft_start_for(f, FREE_MIB << 20), (13_500 - 2_048) << 20);
+        let free = Free::Pct(FREE_PCT).bytes(f.budget);
+        assert_eq!(free, (13_500u64 << 20) / 100 * 8);
+        assert_eq!(soft_start_for(f, free), f.budget - free);
+        // An 8 GB card: about 650 MB, still below its target.
+        let small = crate::cardmem::Figures { budget: 8 << 30, system: 8 << 30, used: 0 };
+        let free = Free::Pct(FREE_PCT).bytes(small.budget);
+        assert_eq!(soft_start_for(small, free), small.budget - free);
+        assert_eq!(Free::Mib(1_000).bytes(f.budget), 1_000 << 20);
     }
 
     #[test]
@@ -261,6 +284,6 @@ mod tests {
         let f = crate::cardmem::Figures { budget: 13_500 << 20, system: 13_500 << 20, used: 0 };
         assert_eq!(soft_start_for(f, 100 << 20), f.target() - (256 << 20));
         let small = crate::cardmem::Figures { budget: 1 << 30, system: 1 << 30, used: 0 };
-        assert_eq!(soft_start_for(small, FREE_MIB << 20), 0);
+        assert_eq!(soft_start_for(small, 2 << 30), 0);
     }
 }
