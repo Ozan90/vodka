@@ -18,7 +18,7 @@
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_game::hooks::{FirstPerson as FirstPersonHooks, ViewStateLayout};
 use larp_loader::callhook::{self, Regs};
@@ -38,10 +38,6 @@ const GP_FP_ACTIVE_AT: usize = 0xBEC;
 const GP_SWITCHED_TO_TP_AT: usize = 0xBF1;
 const GP_SWITCHED_TO_FP_AT: usize = 0xBF2;
 
-const SYNC_NONE: u8 = 0;
-const SYNC_OFF: u8 = 1;
-const SYNC_ON: u8 = 2;
-
 struct ViewStateRuntime {
     layout: ViewStateLayout,
     after_stub: usize,
@@ -58,8 +54,10 @@ struct ViewStateRuntime {
 
 static ON: AtomicBool = AtomicBool::new(false);
 static APPLIED: AtomicBool = AtomicBool::new(false);
-/// Pending native-prompt toggle for `settings::menu` (`SYNC_NONE`, `SYNC_OFF`, `SYNC_ON`).
-static NATIVE_SYNC: AtomicU8 = AtomicU8::new(SYNC_NONE);
+/// The native prompt toggled the switch since `settings::menu` last looked.
+/// Only that is queued, not the value: the menu reads [`on`] when it takes
+/// it, so a direct [`set`] racing the prompt cannot leave a stale value.
+static NATIVE_SYNC: AtomicBool = AtomicBool::new(false);
 static VS_RT: OnceLock<ViewStateRuntime> = OnceLock::new();
 
 thread_local! {
@@ -68,7 +66,7 @@ thread_local! {
 
 /// Sets the first-person view switch (`crate::settings`).
 pub fn set(on: bool) {
-    NATIVE_SYNC.store(SYNC_NONE, Ordering::Release);
+    NATIVE_SYNC.store(false, Ordering::Release);
     store(on);
 }
 
@@ -86,11 +84,7 @@ pub fn on() -> bool {
 /// `settings::menu` can keep its displayed row and F7 toggle aligned without
 /// rewriting `settings.ini`.
 pub(crate) fn take_native_sync() -> Option<bool> {
-    match NATIVE_SYNC.swap(SYNC_NONE, Ordering::AcqRel) {
-        SYNC_OFF => Some(false),
-        SYNC_ON => Some(true),
-        _ => None,
-    }
+    NATIVE_SYNC.swap(false, Ordering::AcqRel).then(on)
 }
 
 fn ptr_ok(addr: u64) -> bool {
@@ -302,13 +296,13 @@ unsafe fn step_view_state(vs: *mut u8, layout: &ViewStateLayout, ops: &ViewState
                         log_transition(mode, FIRST_PERSON, "prompt");
                         store(true);
                         APPLIED.store(true, Ordering::Relaxed);
-                        NATIVE_SYNC.store(SYNC_ON, Ordering::Release);
+                        NATIVE_SYNC.store(true, Ordering::Release);
                     }
                 } else {
                     log_transition(mode, THIRD_PERSON, "prompt");
                     store(false);
                     APPLIED.store(false, Ordering::Relaxed);
-                    NATIVE_SYNC.store(SYNC_OFF, Ordering::Release);
+                    NATIVE_SYNC.store(true, Ordering::Release);
                 }
             }
             return;
@@ -526,6 +520,7 @@ pub unsafe fn install_view_state(base: usize, p: &FirstPersonHooks) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU8;
 
     #[test]
     fn transitions_are_logged_only_when_first_person_changes() {
@@ -722,6 +717,17 @@ mod tests {
         unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
         assert_eq!(rd32(&vs, 0x98), THIRD_PERSON);
         assert_eq!(rd32(&vs, 0xAC), 99);
+    }
+
+    #[test]
+    fn a_direct_setting_racing_the_prompt_leaves_no_stale_menu_sync() {
+        // The prompt switched first person on (`store`), a direct `set(false)`
+        // from F7 or F10 landed, and only then was the sync queued.
+        store(true);
+        set(false);
+        NATIVE_SYNC.store(true, Ordering::Release);
+        assert_eq!(take_native_sync(), Some(false));
+        assert_eq!(take_native_sync(), None);
     }
 
     #[test]
